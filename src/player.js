@@ -188,7 +188,7 @@ class GuildPlayer {
    * listens and stream nothing to an empty channel.
    */
   updateListeners() {
-    if (!this.connection) return;
+if (!this.connection) return;
     if (this.listeners() > 0) {
       clearTimeout(this.idleTimer);
       if (this.pausedForEmpty) {
@@ -201,10 +201,8 @@ class GuildPlayer {
     }
     clearTimeout(this.autoplayTimer);
     if (!this.current) return;
-    if (this.current.autoplay) {
-      this.stopCurrent();
-      return;
-    }
+    if (this.current.autoplay) return;
+    
     // A requested track pauses and waits for the room to fill again.
     if (!this.pausedForEmpty && this.audio.pause()) {
       this.pausedForEmpty = true;
@@ -253,14 +251,21 @@ class GuildPlayer {
     return this.scheduleIdleLeave();
   }
 
-  scheduleAutoplay(delay) {
-    clearTimeout(this.autoplayTimer);
-    this.autoplayTimer = setTimeout(() => {
-      if (!this.current && this.queue.length === 0 && this.autoplay && this.connection && this.listeners() > 0) {
-        this.start({ ...this.autoplay, autoplay: true });
-      }
-    }, delay);
-  }
+  
+scheduleAutoplay(delay) {
+  clearTimeout(this.autoplayTimer);
+  this.autoplayTimer = setTimeout(() => {
+    if (
+      !this.current &&
+      this.queue.length === 0 &&
+      this.autoplay &&
+      this.connection
+    ) {
+      this.start({ ...this.autoplay, autoplay: true });
+    }
+  }, delay);
+}
+
 
   start(track) {
     clearTimeout(this.idleTimer);
