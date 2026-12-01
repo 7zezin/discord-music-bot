@@ -1,14 +1,40 @@
-import { ChannelType, InteractionContextType, MessageFlags, PermissionFlagsBits, SlashCommandBuilder } from 'discord.js';
+import {
+  ActionRowBuilder,
+  ChannelType,
+  ComponentType,
+  InteractionContextType,
+  MessageFlags,
+  PermissionFlagsBits,
+  SlashCommandBuilder,
+  StringSelectMenuBuilder,
+} from 'discord.js';
 import { config, isHttpUrl } from './config.js';
-import { CHIME, playerFor, players, resolveSource, trackFromUrl } from './player.js';
+import { CHIME, playerFor, players, resolveSource, trackFromResult, trackFromUrl } from './player.js';
+import {
+  MAX_RESULTS,
+  describeTrack,
+  lookupTrack,
+  menuOption,
+  parseTrackId,
+  providersEnabled,
+  searchTracks,
+  trackKey,
+  unsupportedLinkReason,
+} from './providers/index.js';
 import { getAutoplaySetting, setAutoplaySetting } from './store.js';
+
+// Autocomplete must answer within 3 seconds, so its search gives up sooner than the pick list's.
+const SUGGESTION_TIMEOUT_MS = Math.min(2_200, config.searchTimeoutMs);
+// How long the pick list waits for a choice.
+const PICK_TIME_MS = 60_000;
 
 const command = (name, description) =>
   new SlashCommandBuilder().setName(name).setDescription(description).setContexts(InteractionContextType.Guild);
 
 export const commands = [
-  command('play', 'Play an audio link or radio stream in your voice channel.')
-    .addStringOption((o) => o.setName('url').setDescription('A direct http or https link to an audio file or stream').setRequired(true)),
+  command('play', 'Play a song by name, or an audio link or radio stream, in your voice channel.')
+    .addStringOption((o) => o.setName('query').setDescription('A song name to search for, or a direct link to an audio file or stream'))
+    .addStringOption((o) => o.setName('song').setDescription('Type a song name and pick it from the suggestions').setAutocomplete(true)),
   command('radio', 'Play one of the radio stations set for this bot.')
     .addStringOption((o) => o.setName('station').setDescription('The station').setRequired(true).setAutocomplete(true)),
   command('testsound', 'Play a short chime to check that voice works.'),
@@ -33,6 +59,7 @@ export const commands = [
 const ephemeral = (interaction, content) => interaction.reply({ content, flags: MessageFlags.Ephemeral, allowedMentions: { parse: [] } });
 
 export async function handleAutocomplete(interaction) {
+  if (interaction.commandName === 'play') return suggestSongs(interaction);
   const focused = interaction.options.getFocused(true);
   const typed = String(focused.value).toLowerCase();
   const options = config.stations.map((s) => ({ name: s.name, value: s.name }));
@@ -86,12 +113,10 @@ async function enqueue(interaction) {
     return ephemeral(interaction, `I need the Connect and Speak permissions in ${channel} to play there.`);
   }
 
+  if (interaction.commandName === 'play') return playRequest(interaction, channel);
+
   let track = CHIME;
-  if (interaction.commandName === 'play') {
-    const url = interaction.options.getString('url', true).trim();
-    if (!isHttpUrl(url)) return ephemeral(interaction, 'That is not a link I can play. Use a direct http or https link to an audio file or stream.');
-    track = trackFromUrl(url);
-  } else if (interaction.commandName === 'radio') {
+  if (interaction.commandName === 'radio') {
     const name = interaction.options.getString('station', true).trim();
     const station = config.stations.find((s) => s.name.toLowerCase() === name.toLowerCase());
     if (!station) {
@@ -102,10 +127,15 @@ async function enqueue(interaction) {
           : 'No radio stations are set yet. Add them as RADIO_STATIONS in the FadeHost panel, for example: Lofi|https://example.com/stream.mp3',
       );
     }
-    track = trackFromUrl(station.url, station.name);
+    track = { ...trackFromUrl(station.url, station.name), live: true };
   }
 
-  await interaction.deferReply();
+  return playNow(interaction, channel, track);
+}
+
+/** Join the member's channel and queue the track, answering in the channel for everyone to see. */
+async function playNow(interaction, channel, track) {
+  if (!interaction.deferred && !interaction.replied) await interaction.deferReply();
   const player = playerFor(interaction.guild);
   player.textChannel = interaction.channel;
   try {
@@ -118,6 +148,106 @@ async function enqueue(interaction) {
     content: place === 0 ? `Playing **${track.title}** in ${channel}.` : `Queued **${track.title}**, number ${place} in the queue.`,
     allowedMentions: { parse: [] },
   });
+}
+
+/**
+ * /play has two options. "song" is filled from the suggestions as the member types;
+ * "query" takes a song name or a link. Whatever it is, one song ends up queued.
+ */
+async function playRequest(interaction, channel) {
+  const input = (interaction.options.getString('song') || interaction.options.getString('query') || '').trim();
+  if (!input) {
+    return ephemeral(interaction, 'Fill in **query** with a song name or a link, or **song** to pick from the suggestions.');
+  }
+
+  // A suggestion that was picked comes back as "source:id".
+  const picked = parseTrackId(input);
+  if (picked) {
+    await interaction.deferReply();
+    const found = await lookupTrack(picked.provider, picked.id).catch(() => null);
+    if (!found) return interaction.editReply('I could not find that song any more. Search for it again.');
+    return playNow(interaction, channel, trackFromResult(found));
+  }
+
+  if (isHttpUrl(input)) {
+    const unsupported = unsupportedLinkReason(input);
+    if (unsupported) return ephemeral(interaction, unsupported);
+    return playNow(interaction, channel, trackFromUrl(input));
+  }
+
+  return searchAndPick(interaction, channel, input);
+}
+
+/** Search by name, show up to 10 results in a list only the member sees, and queue the one they choose. */
+async function searchAndPick(interaction, channel, text) {
+  if (providersEnabled().length === 0) {
+    return ephemeral(interaction, 'Song search is not set up on this bot yet. Paste a direct link to an audio file or stream instead.');
+  }
+
+  await interaction.deferReply({ flags: MessageFlags.Ephemeral });
+  let results;
+  try {
+    results = await searchTracks(text, { limit: MAX_RESULTS });
+  } catch (err) {
+    console.error(`[music-bot] search failed: ${err.message}`);
+    return interaction.editReply('The search did not work. Try again in a moment.');
+  }
+  if (results.length === 0) {
+    return interaction.editReply({ content: `I found nothing for **${text}**. Try other words.`, allowedMentions: { parse: [] } });
+  }
+
+  const customId = `play-pick:${interaction.id}`;
+  const menu = new StringSelectMenuBuilder().setCustomId(customId).setPlaceholder('Pick a song').addOptions(results.map(menuOption));
+  const message = await interaction.editReply({
+    content: `Results for **${text}**. Pick one within ${PICK_TIME_MS / 1000} seconds.`,
+    components: [new ActionRowBuilder().addComponents(menu)],
+    allowedMentions: { parse: [] },
+  });
+
+  let selection;
+  try {
+    selection = await message.awaitMessageComponent({
+      componentType: ComponentType.StringSelect,
+      time: PICK_TIME_MS,
+      filter: (i) => i.customId === customId && i.user.id === interaction.user.id,
+    });
+  } catch {
+    return interaction.editReply({ content: 'No song was picked in time. Run /play again.', components: [] });
+  }
+  await selection.deferUpdate();
+
+  const choice = results.find((r) => trackKey(r) === selection.values[0]);
+  if (!choice) return interaction.editReply({ content: 'That choice is no longer available. Run /play again.', components: [] });
+  const track = trackFromResult(choice);
+
+  const player = playerFor(interaction.guild);
+  player.textChannel = interaction.channel;
+  try {
+    await player.join(channel);
+  } catch (err) {
+    return interaction.editReply({ content: err.message, components: [] });
+  }
+  const place = player.enqueue(track);
+  await interaction.editReply({ content: `You picked **${track.title}**.`, components: [], allowedMentions: { parse: [] } });
+  return interaction.followUp({
+    content: place === 0 ? `Playing **${track.title}** in ${channel}.` : `Queued **${track.title}**, number ${place} in the queue.`,
+    allowedMentions: { parse: [] },
+  });
+}
+
+/** Suggestions for the "song" option: up to 10 matches from the enabled catalogues. */
+async function suggestSongs(interaction) {
+  const typed = String(interaction.options.getFocused()).trim();
+  let choices = [];
+  if (typed.length >= 2 && !isHttpUrl(typed)) {
+    try {
+      const results = await searchTracks(typed, { limit: MAX_RESULTS, timeoutMs: SUGGESTION_TIMEOUT_MS });
+      choices = results.map((r) => ({ name: describeTrack(r), value: trackKey(r) }));
+    } catch {
+      choices = []; // a slow or failing catalogue just shows no suggestions
+    }
+  }
+  return interaction.respond(choices).catch(() => {});
 }
 
 /** /autoplay set, off and show. Settings are saved, so they survive restarts and redeploys. */
