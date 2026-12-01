@@ -116,10 +116,10 @@ export function formatDuration(seconds) {
 const labelOf = (track) => SOURCES[track.provider]?.label ?? track.provider;
 const clip = (text, max) => (text.length > max ? `${text.slice(0, max - 1)}…` : text);
 
-/** "Title -- Artist · Jamendo · 3:21", at most 100 characters (the Discord limit). */
+/** "Title — Artist · Jamendo · 3:21", at most 100 characters (the Discord limit). */
 export function describeTrack(track) {
   const parts = [track.artist, labelOf(track), formatDuration(track.duration)].filter(Boolean);
-  return clip(`${track.title} -- ${parts.join(' · ')}`, 100);
+  return clip(`${track.title} — ${parts.join(' · ')}`, 100);
 }
 
 /** An option for the pick list: the title on top, who and where underneath. */
