@@ -11,6 +11,7 @@ import {
 } from '@discordjs/voice';
 import { config, isHttpUrl } from './config.js';
 import { PlayError, openStream } from './source.js';
+import { streamUrl } from './providers/index.js';
 
 /** One player per Discord server: its voice connection, its queue and what is playing. */
 export const players = new Map();
@@ -28,6 +29,12 @@ export function trackFromUrl(url, title) {
   return { title: title || titleFromUrl(url), source: { type: 'url', url } };
 }
 
+/** A search result from ./providers, played through its source's own audio address. */
+export function trackFromResult(result) {
+  const title = result.artist ? `${result.title} — ${result.artist}` : result.title;
+  return { title, source: { type: 'provider', provider: result.provider, id: result.id }, link: result.link };
+}
+
 function titleFromUrl(url) {
   const { hostname, pathname } = new URL(url);
   const last = pathname.split('/').filter(Boolean).pop() || '';
@@ -43,7 +50,7 @@ export function resolveSource(value) {
   const text = (value || '').trim();
   if (!text || text.toLowerCase() === 'testsound') return CHIME;
   const station = config.stations.find((s) => s.name.toLowerCase() === text.toLowerCase());
-  if (station) return trackFromUrl(station.url, station.name);
+  if (station) return { ...trackFromUrl(station.url, station.name), live: true };
   if (isHttpUrl(text)) return trackFromUrl(text);
   return undefined;
 }
@@ -104,6 +111,8 @@ class GuildPlayer {
     this.startedAt = 0;
     this.failures = 0;
     this.pausedForEmpty = false;
+    // A live station was stopped because the room emptied; it is first in the queue and restarts when someone returns.
+    this.sleeping = false;
     this.idleTimer = null;
     this.autoplayTimer = null;
     this.rejoinTimer = null;
@@ -188,21 +197,43 @@ class GuildPlayer {
    * listens and stream nothing to an empty channel.
    */
   updateListeners() {
-if (!this.connection) return;
+    if (!this.connection) return;
     if (this.listeners() > 0) {
       clearTimeout(this.idleTimer);
       if (this.pausedForEmpty) {
         this.pausedForEmpty = false;
         this.audio.unpause();
+      } else if (this.sleeping) {
+        // A live station starts again from the present, not from where it stopped.
+        this.sleeping = false;
+        this.scheduleResume(LISTENER_DELAY_MS);
       } else if (!this.current && this.queue.length === 0 && this.autoplay) {
         this.scheduleAutoplay(LISTENER_DELAY_MS);
       }
       return;
     }
+
+    // Nobody is listening: the bot stays in the channel and streams nothing.
     clearTimeout(this.autoplayTimer);
-    if (!this.current) return;
-    if (this.current.autoplay) return;
-    
+    if (!this.current) {
+      // A restart that was waiting for the listener's delay is held until someone is back.
+      if (this.queue.length > 0) this.sleeping = true;
+      return;
+    }
+    if (this.current.autoplay) {
+      // Autoplay comes back by itself, so stop it (and its download) instead of pausing it.
+      this.stopCurrent();
+      return;
+    }
+    if (this.current.live) {
+      // A live station cannot be paused: its connection would go stale. Put it first in the queue and stop.
+      if (this.audio.state.status === AudioPlayerStatus.Paused) return; // paused by hand with /pause
+      this.queue.unshift({ ...this.current, announce: false, stopped: false });
+      this.sleeping = true;
+      this.stopCurrent();
+      return;
+    }
+
     // A requested track pauses and waits for the room to fill again.
     if (!this.pausedForEmpty && this.audio.pause()) {
       this.pausedForEmpty = true;
@@ -212,11 +243,14 @@ if (!this.connection) return;
 
   /** Queue a track. Returns 0 when it starts now, else its place in the queue. */
   enqueue(track) {
+    // Whoever asks is in the channel, so someone is listening.
+    this.sleeping = false;
     const entry = { ...track, autoplay: false };
     this.queue.push(entry);
     if (!this.current) {
+      const place = this.queue.length - 1; // 0 when it is first in line and starts now
       this.next();
-      return 0;
+      return place;
     }
     if (this.current.autoplay) {
       // A request takes over from autoplay, which comes back when the queue is done.
@@ -233,6 +267,8 @@ if (!this.connection) return;
     const finished = this.current;
     this.current = null;
     this.pausedForEmpty = false;
+    // A live station is waiting for listeners: start nothing, and do not wait forever if idle leave is on.
+    if (this.sleeping) return this.scheduleIdleLeave();
 
     const track = this.queue.shift();
     if (track) return this.start(track);
@@ -252,30 +288,40 @@ if (!this.connection) return;
   }
 
   
-scheduleAutoplay(delay) {
-  clearTimeout(this.autoplayTimer);
-  this.autoplayTimer = setTimeout(() => {
-    if (
-      !this.current &&
-      this.queue.length === 0 &&
-      this.autoplay &&
-      this.connection
-    ) {
-      this.start({ ...this.autoplay, autoplay: true });
-    }
-  }, delay);
-}
+  scheduleAutoplay(delay) {
+    clearTimeout(this.autoplayTimer);
+    this.autoplayTimer = setTimeout(() => {
+      if (
+        !this.current &&
+        this.queue.length === 0 &&
+        this.autoplay &&
+        this.connection &&
+        this.listeners() > 0 // an empty channel gets no audio
+      ) {
+        this.start({ ...this.autoplay, autoplay: true });
+      }
+    }, delay);
+  }
+
+  /** Someone is back: restart what was waiting in the queue after a short pause for the voice handshake. */
+  scheduleResume(delay) {
+    clearTimeout(this.autoplayTimer);
+    this.autoplayTimer = setTimeout(() => {
+      if (!this.current && !this.sleeping && this.connection && this.listeners() > 0) this.next();
+    }, delay);
+  }
 
 
   start(track) {
     clearTimeout(this.idleTimer);
-    const fromLink = track.source.type === 'url';
+    const fromProvider = track.source.type === 'provider';
+    const fromLink = track.source.type === 'url' || fromProvider;
     const ffmpeg = spawn(config.ffmpegPath, ffmpegArgs(track.source), { stdio: [fromLink ? 'pipe' : 'ignore', 'pipe', 'pipe'] });
     this.ffmpeg = ffmpeg;
     const download = fromLink ? new AbortController() : null;
     this.download = download;
     // What the member is told when it fails: our own words, never FFmpeg's.
-    let problem = 'Check that the link goes straight to an audio file or stream.';
+    let problem = fromProvider ? 'That song could not be streamed. Try another result.' : 'Check that the link goes straight to an audio file or stream.';
     let stderr = '';
     ffmpeg.stderr.on('data', (chunk) => {
       stderr = (stderr + chunk).slice(-2000);
@@ -291,7 +337,10 @@ scheduleAutoplay(delay) {
 
     if (fromLink) {
       ffmpeg.stdin.on('error', () => {}); // FFmpeg stopped before the download did
-      openStream(track.source.url, download.signal)
+      // A song from a search asks its source for the audio address now, because those addresses can expire.
+      const address = fromProvider ? streamUrl(track.source, download.signal) : Promise.resolve(track.source.url);
+      address
+        .then((url) => openStream(url, download.signal))
         .then((body) => {
           body.on('error', () => ffmpeg.stdin.destroy());
           body.pipe(ffmpeg.stdin);
@@ -330,7 +379,15 @@ scheduleAutoplay(delay) {
   }
 
   skip() {
-    if (!this.current) return false;
+    if (!this.current) {
+      // A live station waiting for listeners can be dropped too.
+      if (this.sleeping && this.queue.length > 0) {
+        this.queue.shift();
+        if (this.queue.length === 0) this.sleeping = false;
+        return true;
+      }
+      return false;
+    }
     this.stopCurrent();
     return true;
   }
@@ -338,6 +395,7 @@ scheduleAutoplay(delay) {
   /** Clear the queue. With autoplay on, stay in the channel; otherwise leave. */
   stop() {
     this.queue = [];
+    this.sleeping = false;
     if (this.autoplayChannel) {
       this.stopCurrent();
       return;
@@ -376,6 +434,7 @@ scheduleAutoplay(delay) {
     if (this.current) this.current.stopped = true;
     this.current = null;
     this.pausedForEmpty = false;
+    this.sleeping = false;
     this.stopFfmpeg();
     this.audio.stop(true);
     clearTimeout(this.idleTimer);
@@ -407,6 +466,7 @@ scheduleAutoplay(delay) {
       const state = this.audio.state.status === AudioPlayerStatus.Paused ? ' (paused)' : this.current.autoplay ? ' (autoplay)' : '';
       lines.push(`Now playing: **${this.current.title}**${state}`);
     }
+    if (this.sleeping) lines.push('Waiting for someone to join the channel:');
     this.queue.slice(0, 10).forEach((track, i) => lines.push(`${i + 1}. ${track.title}`));
     if (this.queue.length > 10) lines.push(`and ${this.queue.length - 10} more`);
     return lines.length > 0 ? lines.join('\n') : 'Nothing is playing and the queue is empty.';
